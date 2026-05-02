@@ -21,7 +21,6 @@
 #include "dflash27b.h"
 #include "internal.h"
 #include "dflash_graph.h"
-#include "qwen3_drafter.h"
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -50,11 +49,6 @@ extern "C" void dflash27b_launch_bf16_to_f32(const void * src,
 #include <cmath>
 #include <cstdint>
 
-#ifdef _WIN32
-#define setenv(name, value, overwrite) _putenv_s(name, value)
-#define unsetenv(name) _putenv_s(name, "")
-#endif
-
 #if defined(_WIN32)
 #if !defined(NOMINMAX)
 #define NOMINMAX
@@ -78,6 +72,8 @@ extern "C" void dflash27b_launch_bf16_to_f32(const void * src,
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "compat.h"
 
 using namespace dflash27b;
 
@@ -1219,174 +1215,39 @@ int main(int argc, char ** argv) {
         std::fflush(stdout);
     }
 
-    StepGraph sg;
+    // Two StepGraphs: target verify (huge graph ~3000 nodes) and draft forward
+    // (small graph ~200 nodes) have very different topologies.  Sharing one
+    // ggml_gallocr made every call to one path see needs_realloc=true after a
+    // call to the other (n_nodes mismatch), forcing a graph re-walk and often
+    // a cudaMalloc on every spec-decode iteration (issue #55).  Splitting the
+    // gallocrs lets each settle into a steady state and stop reallocating.
+    StepGraph target_sg;
+    StepGraph draft_sg;
+    StepGraph & sg = target_sg;   // alias for prefill / target-verify call sites
     bool daemon_first_iter = true;
-    bool target_parked = false;
-    bool draft_parked  = false;
-    // pflash drafter (lazy-loaded on first `compress` command)
-    dflash27b::DrafterContext drafter_ctx;
-    bool drafter_loaded = false;
 
     while (true) {
         std::string prompt_file_str;
         if (daemon_mode) {
             std::string line;
             if (!std::getline(std::cin, line)) break;
-
-            // ── Park/unpark commands (additive on top of latest daemon) ─────
-            // "park draft" frees ~3.3GB, "park target" frees ~15GB,
-            // "park all" or "park" frees both. ACK via stream_emit(-1).
-            auto starts_with = [](const std::string& s, const char* pre) {
-                size_t n = std::strlen(pre);
-                return s.size() >= n && s.compare(0, n, pre) == 0;
-            };
-            if (starts_with(line, "park")) {
-                bool want_draft  = (line == "park" || line == "park all" || line == "park draft");
-                bool want_target = (line == "park" || line == "park all" || line == "park target");
-                if (want_draft && !draft_parked) {
-                    free_draft_weights(dw);
-                    draft_parked = true;
-                    std::printf("[park] draft released\n"); std::fflush(stdout);
-                }
-                if (want_target && !target_parked) {
-                    free_target_weights(w);
-                    target_parked = true;
-                    std::printf("[park] target released\n"); std::fflush(stdout);
-                }
-                stream_emit(-1);
-                continue;
-            }
-            if (line == "free drafter" || line == "drafter free") {
-                if (drafter_loaded) {
-                    dflash27b::free_drafter(drafter_ctx);
-                    drafter_loaded = false;
-                    std::printf("[drafter] freed\n"); std::fflush(stdout);
-                }
-                stream_emit(-1);
-                continue;
-            }
-                        if (starts_with(line, "unpark")) {
-                bool want_draft  = (line == "unpark" || line == "unpark all" || line == "unpark draft");
-                bool want_target = (line == "unpark" || line == "unpark all" || line == "unpark target");
-                if (want_target && target_parked) {
-                    if (!load_target_gguf(target_path, backend, w)) {
-                        std::fprintf(stderr, "[unpark] target: %s\n", dflash27b_last_error());
-                        stream_emit(-1); continue;
-                    }
-                    target_parked = false;
-                    std::printf("[unpark] target restored\n"); std::fflush(stdout);
-                }
-                if (want_draft && draft_parked) {
-                    if (!load_draft_safetensors(draft_path, backend, dw)) {
-                        std::fprintf(stderr, "[unpark] draft: %s\n", dflash27b_last_error());
-                        stream_emit(-1); continue;
-                    }
-                    draft_parked = false;
-                    std::printf("[unpark] draft restored\n"); std::fflush(stdout);
-                }
-                stream_emit(-1);
-                continue;
-            }
-
-            // ── Compress command (pflash speculative prefill) ───────────────
-            // Format: "compress <src_bin_path> <keep_ratio_x1000> <drafter_gguf>"
-            //   src_bin_path:   int32 token IDs file (drafter vocab)
-            //   keep_ratio_x1000: integer keep ratio × 1000 (e.g. 20 → 0.020)
-            //   drafter_gguf:   path to Qwen3-0.6B GGUF (loaded lazily once)
-            // Output: stream of int32 compressed token IDs, terminated by -1.
-            // Drafter coexists with target+draft via libllama in the same
-            // ggml allocator — no park/unpark needed for compression itself.
-            if (starts_with(line, "compress ")) {
-                char ppath[1024];
-                int  keep_x1000 = 0;
-                char drafter_path[1024];
-                int n = std::sscanf(line.c_str() + 9, "%1023s %d %1023s",
-                                    ppath, &keep_x1000, drafter_path);
-                if (n != 3) {
-                    std::fprintf(stderr,
-                                 "[compress] bad args, need: <bin> <keep_x1000> <drafter_gguf>\n");
-                    stream_emit(-1); continue;
-                }
-                auto src_ids = read_int32_file(ppath);
-                if (src_ids.empty()) {
-                    std::fprintf(stderr, "[compress] empty input\n");
-                    stream_emit(-1); continue;
-                }
-
-                // Park target + draft before allocating drafter context so
-                // the drafter's KV (~1.3 GB Q4_0) + scratch (~600 MB) have
-                // headroom on a 24 GB card. Restore after scoring.
-                bool restore_target = !target_parked;
-                bool restore_draft  = !draft_parked;
-                if (restore_target) {
-                    free_target_weights(w);
-                    target_parked = true;
-                    std::printf("[compress] target parked\n"); std::fflush(stdout);
-                }
-                if (restore_draft) {
-                    free_draft_weights(dw);
-                    draft_parked = true;
-                    std::printf("[compress] draft parked\n"); std::fflush(stdout);
-                }
-
-                if (!drafter_loaded) {
-                    if (!dflash27b::load_drafter(drafter_path, /*gpu_layers=*/999, drafter_ctx)) {
-                        std::fprintf(stderr, "[compress] load_drafter failed: %s\n",
-                                     dflash27b_last_error());
-                        stream_emit(-1); continue;
-                    }
-                    drafter_loaded = true;
-                    std::printf("[drafter] loaded %s (n_layer=%d n_head=%d n_head_kv=%d)\n",
-                                drafter_path, drafter_ctx.weights.n_layer,
-                                drafter_ctx.weights.n_head, drafter_ctx.weights.n_head_kv);
-                    std::fflush(stdout);
-                }
-
-                float keep = (float)keep_x1000 / 1000.0f;
-                auto compressed = dflash27b::drafter_score_and_compress(
-                    drafter_ctx, src_ids, keep);
-                std::printf("[compress] %zu -> %zu tokens (keep_ratio=%.3f)\n",
-                            src_ids.size(), compressed.size(), keep);
-                std::fflush(stdout);
-
-                // Restore daemon state for the (almost certainly) following
-                // generate command.
-                if (restore_target) {
-                    if (!load_target_gguf(target_path, backend, w)) {
-                        std::fprintf(stderr, "[compress] target restore: %s\n",
-                                     dflash27b_last_error());
-                        stream_emit(-1); continue;
-                    }
-                    target_parked = false;
-                    std::printf("[compress] target restored\n"); std::fflush(stdout);
-                }
-                if (restore_draft) {
-                    if (!load_draft_safetensors(draft_path, backend, dw)) {
-                        std::fprintf(stderr, "[compress] draft restore: %s\n",
-                                     dflash27b_last_error());
-                        stream_emit(-1); continue;
-                    }
-                    draft_parked = false;
-                    std::printf("[compress] draft restored\n"); std::fflush(stdout);
-                }
-
-                for (int32_t t : compressed) stream_emit(t);
-                stream_emit(-1);
-                continue;
-            }
-
             char ppath[1024];
             if (std::sscanf(line.c_str(), "%1023s %d", ppath, &n_gen) != 2) continue;
             prompt_file_str = ppath;
             prompt_path = prompt_file_str.c_str();
 
-            // Reset cache state between requests. On the first request the
-            // cache was promoted from prefill-only to full (with rollback
-            // tensors) by migrate_prefill_cache. On subsequent requests we
-            // just zero all state tensors in place — no GPU buffer free/alloc.
+            // Rebuild cache + step graph between requests so KV / SSM / conv /
+            // target_feat ring start fresh. Weights stay resident.
             if (!daemon_first_iter) {
-                step_graph_free(sg);
-                reset_target_cache(cache);
+                step_graph_destroy(target_sg);
+                step_graph_destroy(draft_sg);
+                free_target_cache(cache);
+                if (!create_target_cache(w, max_ctx, max_verify_tokens, backend, cache,
+                                         /*prefill_only=*/true)) {
+                    std::fprintf(stderr, "cache realloc: %s\n", dflash27b_last_error());
+                    stream_emit(-1);
+                    continue;
+                }
             }
             daemon_first_iter = false;
         }
@@ -1563,7 +1424,8 @@ int main(int argc, char ** argv) {
 
         // Promote prefill-only cache to full decode cache
         auto t_mig0 = std::chrono::steady_clock::now();
-        step_graph_destroy(sg);
+        step_graph_destroy(target_sg);
+        step_graph_destroy(draft_sg);
         if (!migrate_prefill_cache(w, max_ctx, max_verify_tokens, backend, cache)) {
             std::fprintf(stderr, "cache migration: %s\n", dflash27b_last_error());
             return 1;
@@ -1644,7 +1506,8 @@ int main(int argc, char ** argv) {
     // Promote prefill-only cache to full decode cache with rollback tensors.
     // Copies KV, SSM/conv state, and target_feat device→device (~1 ms).
     auto t_mig0 = std::chrono::steady_clock::now();
-    step_graph_destroy(sg);
+    step_graph_destroy(target_sg);
+    step_graph_destroy(draft_sg);
     if (!migrate_prefill_cache(w, max_ctx, max_verify_tokens, backend, cache)) {
         std::fprintf(stderr, "cache migration: %s\n", dflash27b_last_error());
         return 1;
@@ -1702,14 +1565,16 @@ int main(int argc, char ** argv) {
         const int draft_ctx   = std::min(committed, DRAFT_CTX_MAX);
         const int draft_start = committed - draft_ctx;
 
-        // 2) Draft forward
-        if (!build_draft_step(sg, dw, w, backend, /*ctx_len=*/draft_ctx)) {
+        // 2) Draft forward — uses draft_sg so its gallocr settles into a
+        // small-graph shape (≈200 nodes) instead of bouncing with the target
+        // verify path's huge-graph shape (≈3000 nodes) (issue #55).
+        if (!build_draft_step(draft_sg, dw, w, backend, /*ctx_len=*/draft_ctx)) {
             std::fprintf(stderr, "draft build failed\n"); return 1;
         }
         auto T_draft_build = sync_us();
         tt_draft_build += std::chrono::duration<double, std::micro>(T_draft_build - T0).count();
 
-        ggml_backend_tensor_set(sg.inp_embed, noise_embed_buf.data(), 0,
+        ggml_backend_tensor_set(draft_sg.inp_embed, noise_embed_buf.data(), 0,
                                 sizeof(float) * noise_embed_buf.size());
 
         // target_hidden_cat: copy the draft-window slice of cache.target_feat
@@ -1726,13 +1591,13 @@ int main(int argc, char ** argv) {
 
         dflash27b_launch_bf16_to_f32(
             (const char *)cache.target_feat->data + (size_t)slot0 * elt_feat * fc_in,
-            sg.target_hidden_cat->data,
+            draft_sg.target_hidden_cat->data,
             (size_t)pre_n * fc_in,
             nullptr);
         if (post_n > 0) {
             dflash27b_launch_bf16_to_f32(
                 (const char *)cache.target_feat->data,
-                (char *)sg.target_hidden_cat->data + (size_t)pre_n * fc_in * sizeof(float),
+                (char *)draft_sg.target_hidden_cat->data + (size_t)pre_n * fc_in * sizeof(float),
                 (size_t)post_n * fc_in,
                 nullptr);
         }
@@ -1741,17 +1606,17 @@ int main(int argc, char ** argv) {
 
         for (int i = 0; i < q_len; i++) pos_q_buf[i] = draft_ctx + i;
         for (int i = 0; i < draft_ctx + q_len; i++) pos_k_buf[i] = i;
-        ggml_backend_tensor_set(sg.positions,   pos_q_buf.data(), 0, sizeof(int32_t) * q_len);
-        ggml_backend_tensor_set(sg.positions_k, pos_k_buf.data(), 0, sizeof(int32_t) * (draft_ctx + q_len));
+        ggml_backend_tensor_set(draft_sg.positions,   pos_q_buf.data(), 0, sizeof(int32_t) * q_len);
+        ggml_backend_tensor_set(draft_sg.positions_k, pos_k_buf.data(), 0, sizeof(int32_t) * (draft_ctx + q_len));
         auto T_draft_set = sync_us();
         tt_draft_set += std::chrono::duration<double, std::micro>(T_draft_set - T_draft_copy).count();
 
-        auto st = ggml_backend_graph_compute(backend, sg.gf);
+        auto st = ggml_backend_graph_compute(backend, draft_sg.gf);
         if (st != GGML_STATUS_SUCCESS) { std::fprintf(stderr, "draft compute %d\n", (int)st); return 1; }
         auto T_draft_compute = sync_us();
         tt_draft_compute += std::chrono::duration<double, std::micro>(T_draft_compute - T_draft_set).count();
 
-        ggml_backend_tensor_get(sg.logits, draft_logits_buf.data(), 0,
+        ggml_backend_tensor_get(draft_sg.logits, draft_logits_buf.data(), 0,
                                 sizeof(float) * vocab * q_len);
         for (int i = 0; i < q_len; i++) {
             draft_tok[i] = argmax_f32(draft_logits_buf.data() + (size_t)i * vocab, vocab);
@@ -2513,7 +2378,8 @@ int main(int argc, char ** argv) {
 
     } // end while(true)
 
-    step_graph_destroy(sg);
+    step_graph_destroy(target_sg);
+    step_graph_destroy(draft_sg);
     free_target_cache(cache);
     free_draft_weights(dw);
     free_target_weights(w);

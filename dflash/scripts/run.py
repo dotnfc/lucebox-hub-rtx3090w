@@ -5,12 +5,7 @@ Streaming one-shot generation.
     echo "Write a haiku about GPUs" | python3 scripts/run.py
 
 Tokens print live as they are committed by the spec-decode loop.
-Auto-applies the Qwen3.5/3.6 chat template unless --raw is passed.
-
-Default target is Qwen3.6-27B-Q4_K_M.gguf. Override with `--target` or the
-`DFLASH_TARGET` env var (also honored by bench_he.py / bench_llm.py).
-The HF tokenizer repo defaults to `Qwen/Qwen3.6-27B` and can be overridden via
-the `DFLASH_TOKENIZER` env var.
+Auto-applies Qwen3.5 chat template unless --raw is passed.
 """
 import argparse
 import os
@@ -23,9 +18,8 @@ from pathlib import Path
 
 def default_paths():
     return {
-        "target": os.environ.get("DFLASH_TARGET",
-                                 "models/Qwen3.6-27B-Q4_K_M.gguf"),
-        "draft":  os.environ.get("DFLASH_DRAFT", "models/draft"),
+        "target": "models/Qwen3.5-27B-Q4_K_M.gguf",
+        "draft":  "models/draft",
         "bin":    "build/test_dflash" + (".exe" if sys.platform == "win32" else ""),
     }
 
@@ -89,6 +83,9 @@ def main():
                          "value much larger than needed (e.g. 131072 on a "
                          "16K prompt) massively degrades attention speed "
                          "because the kernel strides over unused KV.")
+    ap.add_argument("--enable-thinking", action="store_true",
+                    help="Enable Qwen3 thinking mode (wraps reasoning in "
+                         "<think>...</think>). Uses more tokens.")
     args = ap.parse_args()
 
     prompt_text = args.prompt if args.prompt else sys.stdin.read().strip()
@@ -96,8 +93,7 @@ def main():
         sys.exit("no prompt")
 
     from transformers import AutoTokenizer
-    tok_repo = os.environ.get("DFLASH_TOKENIZER", "Qwen/Qwen3.6-27B")
-    tokenizer = AutoTokenizer.from_pretrained(tok_repo,
+    tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-27B",
                                               trust_remote_code=True)
 
     if args.raw:
@@ -108,7 +104,8 @@ def main():
             msgs.append({"role": "system", "content": args.system})
         msgs.append({"role": "user", "content": prompt_text})
         text = tokenizer.apply_chat_template(msgs, tokenize=False,
-                                             add_generation_prompt=True)
+                                             add_generation_prompt=True,
+                                             enable_thinking=args.enable_thinking)
 
     draft_path = resolve_draft(args.draft)
     im_end_id = tokenizer.encode("<|im_end|>", add_special_tokens=False)

@@ -40,10 +40,9 @@ venv/
 env/
 .env
 
-# IDE / tooling caches
+# IDE
 .vscode/
 .idea/
-.serena/
 *.swp
 *.swo
 *~
